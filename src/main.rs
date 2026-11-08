@@ -44,8 +44,10 @@ struct WslManagerApp {
     is_cleaning: bool,
     is_stopping: bool,
     stop_requested_at: Option<Instant>,
+    keepalive_process: Option<std::process::Child>,
     last_status_check: Instant,
     last_network_check: Instant,
+    last_xrdp_check: Instant,
 
     // Embedded Terminal
     terminal_output: VecDeque<String>,
@@ -133,8 +135,10 @@ impl WslManagerApp {
             is_cleaning: false,
             is_stopping: false,
             stop_requested_at: None,
+            keepalive_process: None,
             last_status_check: Instant::now() - Duration::from_secs(10),
             last_network_check: Instant::now() - Duration::from_secs(10),
+            last_xrdp_check: Instant::now() - Duration::from_secs(10),
 
             terminal_output: VecDeque::new(),
             terminal_input: String::new(),
@@ -173,12 +177,16 @@ impl WslManagerApp {
 
             // Check XRDP port 3390 on localhost ONLY if WSL process exists
             if self.vmmem_mb.is_some() {
-                let listening = std::net::TcpStream::connect_timeout(
-                    &"127.0.0.1:3390".parse().unwrap(),
-                    Duration::from_millis(60),
-                )
-                .is_ok();
-                self.is_xrdp_active = listening;
+                let should_check = !self.is_xrdp_active || self.last_xrdp_check.elapsed() > Duration::from_secs(6);
+                if should_check {
+                    let listening = std::net::TcpStream::connect_timeout(
+                        &"127.0.0.1:3390".parse().unwrap(),
+                        Duration::from_millis(60),
+                    )
+                    .is_ok();
+                    self.is_xrdp_active = listening;
+                    self.last_xrdp_check = Instant::now();
+                }
             } else {
                 self.is_xrdp_active = false;
                 self.wsl_ip = None;
@@ -212,6 +220,44 @@ impl WslManagerApp {
                 });
                 self.last_network_check = Instant::now();
             }
+        }
+
+        if self.vmmem_mb.is_some() && !self.is_stopping {
+            self.ensure_keepalive();
+        }
+    }
+
+    fn ensure_keepalive(&mut self) {
+        if self.is_stopping {
+            return;
+        }
+        let is_alive = match &mut self.keepalive_process {
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                _ => false,
+            },
+            None => false,
+        };
+
+        if !is_alive {
+            let child = std::process::Command::new("wsl.exe")
+                .arg("-d")
+                .arg("Ubuntu-22.04")
+                .arg("-u")
+                .arg("root")
+                .arg("--")
+                .arg("sleep")
+                .arg("infinity")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .ok();
+            self.keepalive_process = child;
+        }
+    }
+
+    fn stop_keepalive(&mut self) {
+        if let Some(mut child) = self.keepalive_process.take() {
+            let _ = child.kill();
         }
     }
 
@@ -320,6 +366,7 @@ impl WslManagerApp {
     }
 
     fn launch_gui(&mut self) {
+        self.ensure_keepalive();
         self.status_message = "Starting GUI session...".to_string();
         let rdp_path = self.app_dir.join("Ubuntu.rdp");
 
@@ -350,6 +397,7 @@ impl WslManagerApp {
     }
 
     fn shutdown_wsl(&mut self) {
+        self.stop_keepalive();
         if self.is_stopping {
             return;
         }
